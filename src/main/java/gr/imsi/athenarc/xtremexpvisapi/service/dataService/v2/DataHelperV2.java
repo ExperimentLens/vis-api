@@ -646,15 +646,19 @@ public class DataHelperV2 {
   protected String buildHistogramStatsSql(
       String fromClause, String column, List<AbstractFilter> filters) {
     String c = getCorrectedString(column);
-    return "SELECT MIN("
+    // Cast to DOUBLE so a non-numeric column fails here with a clean DuckDB conversion
+    // error (-> HTTP 400) instead of a Java ClassCastException when the row is read back.
+    // SUM() of an integer CASE promotes to HUGEINT in DuckDB; cast to BIGINT so the
+    // JDBC ResultSet.getLong() call reading it back doesn't have to handle int128.
+    return "SELECT CAST(MIN("
         + c
-        + ") AS min_val, MAX("
+        + ") AS DOUBLE) AS min_val, CAST(MAX("
         + c
-        + ") AS max_val,"
+        + ") AS DOUBLE) AS max_val,"
         + " COUNT(*) AS total_count,"
-        + " SUM(CASE WHEN "
+        + " CAST(SUM(CASE WHEN "
         + c
-        + " IS NULL THEN 1 ELSE 0 END) AS null_count"
+        + " IS NULL THEN 1 ELSE 0 END) AS BIGINT) AS null_count"
         + " FROM "
         + fromClause
         + filtersToWhereClause(filters);
@@ -720,6 +724,39 @@ public class DataHelperV2 {
   private String sanitizeIdent(String name) {
     if (name == null) return "col";
     return name.toLowerCase().replaceAll("[^a-zA-Z0-9_]", "_");
+  }
+
+  /** Serializes every row of a result set to a JSON array string, column names as-is. */
+  protected String resultSetToJsonArray(ResultSet resultSet) throws SQLException {
+    var metaData = resultSet.getMetaData();
+    int columnCount = metaData.getColumnCount();
+    String[] columnNames = new String[columnCount + 1];
+
+    for (int i = 1; i <= columnCount; i++) {
+      columnNames[i] = metaData.getColumnName(i);
+    }
+
+    StringWriter writer = new StringWriter();
+    JsonFactory factory = objectMapper.getFactory();
+
+    try (JsonGenerator gen = factory.createGenerator(writer)) {
+      gen.writeStartArray();
+      while (resultSet.next()) {
+        gen.writeStartObject();
+        for (int i = 1; i <= columnCount; i++) {
+          gen.writeFieldName(columnNames[i]);
+          objectMapper.writeValue(gen, resultSet.getObject(i));
+        }
+        gen.writeEndObject();
+      }
+      gen.writeEndArray();
+    } catch (IOException ioe) {
+      log.warning("Failed to stream JSON: " + ioe.getMessage());
+
+      return "[]";
+    }
+
+    return writer.toString();
   }
 
   /**

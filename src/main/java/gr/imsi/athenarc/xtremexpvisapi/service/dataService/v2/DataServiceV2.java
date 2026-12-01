@@ -8,9 +8,12 @@ import gr.imsi.athenarc.xtremexpvisapi.domain.metadata.DatasetType;
 import gr.imsi.athenarc.xtremexpvisapi.domain.metadata.MetadataResponseV2;
 import gr.imsi.athenarc.xtremexpvisapi.domain.queryv2.DataRequest;
 import gr.imsi.athenarc.xtremexpvisapi.domain.queryv2.DataResponse;
+import gr.imsi.athenarc.xtremexpvisapi.domain.queryv2.HistogramRequest;
+import gr.imsi.athenarc.xtremexpvisapi.domain.queryv2.HistogramResponse;
 import gr.imsi.athenarc.xtremexpvisapi.domain.queryv2.params.Column;
 import gr.imsi.athenarc.xtremexpvisapi.domain.queryv2.params.DataSource;
 import gr.imsi.athenarc.xtremexpvisapi.domain.queryv2.params.FileType;
+import gr.imsi.athenarc.xtremexpvisapi.domain.queryv2.params.filter.AbstractFilter;
 import gr.imsi.athenarc.xtremexpvisapi.service.files.FileRegistry;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -24,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
@@ -365,6 +369,144 @@ public class DataServiceV2 {
                     dataProcessingExecutor);
               } catch (RejectedExecutionException rej) {
                 CompletableFuture<MetadataResponseV2> failed = new CompletableFuture<>();
+                failed.completeExceptionally(
+                    new RuntimeException("Server busy: too many concurrent requests", rej));
+                return failed;
+              }
+            });
+  }
+
+  /**
+   * Equi-width histogram computed entirely in DuckDB: one stats query to find min/max/counts, then
+   * one binning query. Response size is bounded by the bucket count regardless of source row count.
+   */
+  public CompletableFuture<HistogramResponse> getHistogram(
+      HistogramRequest request, String authorization) throws Exception, SQLException {
+    return dataQueryHelper
+        .getFilePathForDataset(request.getDataSource(), authorization)
+        .thenCompose(
+            filePath -> {
+              try {
+                return CompletableFuture.supplyAsync(
+                    () -> {
+                      boolean permitAcquired = false;
+                      try {
+                        try {
+                          permitAcquired = duckDbSemaphore.tryAcquire(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                          Thread.currentThread().interrupt();
+                          throw new RuntimeException("Interrupted while waiting for DB permit", ie);
+                        }
+
+                        if (!permitAcquired) {
+                          throw new RuntimeException(
+                              "Server overloaded: too many concurrent DB queries");
+                        }
+
+                        try (Connection connection = this.dataSource.getConnection();
+                            Statement statement = connection.createStatement()) {
+                          String resolvedPath = dataQueryHelper.resolveJsonIfNeeded(filePath);
+                          FileType fileType = dataQueryHelper.detectFileType(resolvedPath);
+                          String fromClause = dataQueryHelper.getFileTypeSQL(fileType, resolvedPath);
+
+                          int buckets = request.getBuckets() != null ? request.getBuckets() : 30;
+                          List<AbstractFilter> filters =
+                              request.getFilters() != null ? request.getFilters() : List.of();
+
+                          HistogramResponse response = new HistogramResponse();
+                          response.setColumn(request.getColumn());
+                          response.setBuckets(buckets);
+
+                          String statsSql =
+                              dataQueryHelper.buildHistogramStatsSql(
+                                  fromClause, request.getColumn(), filters);
+
+                          try (ResultSet statsRs = statement.executeQuery(statsSql)) {
+                            if (!statsRs.next()) {
+                              response.setData("[]");
+
+                              return response;
+                            }
+
+                            long totalCount = statsRs.getLong("total_count");
+                            long nullCount = statsRs.getLong("null_count");
+
+                            response.setTotalCount(totalCount);
+                            response.setNullCount(nullCount);
+
+                            // Shared bin edges override this dataset's own range, so several
+                            // datasets can be binned onto the same axis for an overlay chart.
+                            boolean hasOverride = request.getMin() != null && request.getMax() != null;
+
+                            Double minVal;
+                            Double maxVal;
+
+                            if (hasOverride) {
+                              minVal = request.getMin();
+                              maxVal = request.getMax();
+                            } else {
+                              Object minObj = statsRs.getObject("min_val");
+                              Object maxObj = statsRs.getObject("max_val");
+
+                              minVal = minObj == null ? null : ((Number) minObj).doubleValue();
+                              maxVal = maxObj == null ? null : ((Number) maxObj).doubleValue();
+                            }
+
+                            if (minVal == null || maxVal == null) {
+                              response.setData("[]");
+
+                              return response;
+                            }
+
+                            response.setMin(minVal);
+                            response.setMax(maxVal);
+
+                            // Unbox once: minVal/maxVal are boxed Doubles, so comparing them
+                            // with == would be reference equality, not value equality.
+                            double minPrimitive = minVal;
+                            double maxPrimitive = maxVal;
+
+                            // A single distinct value (or a degenerate override range): binning
+                            // would divide by a zero range.
+                            if (minPrimitive == maxPrimitive) {
+                              long nonNullCount = totalCount - nullCount;
+
+                              response.setBuckets(1);
+                              response.setData(
+                                  "[{\"bucket\":0,\"bin_lo\":" + minPrimitive + ",\"bin_hi\":"
+                                      + maxPrimitive + ",\"count\":" + nonNullCount + "}]");
+
+                              return response;
+                            }
+
+                            String binsSql =
+                                dataQueryHelper.buildHistogramBinsSql(
+                                    fromClause, request.getColumn(), filters, buckets,
+                                    minPrimitive, maxPrimitive);
+
+                            try (ResultSet binsRs = statement.executeQuery(binsSql)) {
+                              response.setData(dataQueryHelper.resultSetToJsonArray(binsRs));
+                            }
+
+                            return response;
+                          }
+
+                        } catch (SQLException e) {
+                          // CompletionException is passed to .exceptionally() unwrapped by one
+                          // level (unlike a plain RuntimeException), so its cause is the
+                          // SQLException itself and the controller can map it to a 400.
+                          throw new CompletionException("Failed to compute histogram", e);
+                        }
+
+                      } finally {
+                        if (permitAcquired) {
+                          duckDbSemaphore.release();
+                        }
+                      }
+                    },
+                    dataProcessingExecutor);
+              } catch (RejectedExecutionException rej) {
+                CompletableFuture<HistogramResponse> failed = new CompletableFuture<>();
                 failed.completeExceptionally(
                     new RuntimeException("Server busy: too many concurrent requests", rej));
                 return failed;

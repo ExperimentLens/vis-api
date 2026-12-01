@@ -9,6 +9,7 @@ import gr.imsi.athenarc.xtremexpvisapi.domain.queryv1.TabularResponse;
 import gr.imsi.athenarc.xtremexpvisapi.domain.queryv1.TimeSeriesRequest;
 import gr.imsi.athenarc.xtremexpvisapi.domain.queryv1.TimeSeriesResponse;
 import gr.imsi.athenarc.xtremexpvisapi.domain.queryv2.DataRequest;
+import gr.imsi.athenarc.xtremexpvisapi.domain.queryv2.HistogramRequest;
 import gr.imsi.athenarc.xtremexpvisapi.domain.queryv2.params.DataSource;
 import gr.imsi.athenarc.xtremexpvisapi.service.dataService.v1.DataServiceV1;
 import gr.imsi.athenarc.xtremexpvisapi.service.dataService.v2.DataServiceV2;
@@ -112,6 +113,40 @@ public class DataController {
                             e.getSQLState() != null ? e.getSQLState() : "Unknown"));
               } else {
                 LOG.error("Error executing DuckDB tabular query", throwable);
+                return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(
+                        Map.of(
+                            "error", "Internal Server Error", "message", throwable.getMessage()));
+              }
+            });
+  }
+
+  @PostMapping("/histogram")
+  public CompletableFuture<ResponseEntity<Object>> getHistogram(
+      @Valid @RequestBody HistogramRequest histogramRequest,
+      @RequestHeader(value = "Authorization", required = false) String authorization)
+      throws SQLException, Exception {
+    LOG.info("Request for histogram {}", histogramRequest);
+
+    return dataServiceV2
+        .getHistogram(histogramRequest, authorization)
+        .thenApply(response -> ResponseEntity.ok((Object) response))
+        .exceptionally(
+            throwable -> {
+              if (throwable.getCause() instanceof SQLException) {
+                SQLException e = (SQLException) throwable.getCause();
+                LOG.error("SQL error executing DuckDB histogram query", e);
+                return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body(
+                        Map.of(
+                            "error",
+                            "SQL Error",
+                            "message",
+                            e.getMessage(),
+                            "sqlState",
+                            e.getSQLState() != null ? e.getSQLState() : "Unknown"));
+              } else {
+                LOG.error("Error executing DuckDB histogram query", throwable);
                 return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .body(
                         Map.of(

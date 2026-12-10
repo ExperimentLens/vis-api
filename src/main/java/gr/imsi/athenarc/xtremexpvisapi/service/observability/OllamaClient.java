@@ -34,29 +34,32 @@ public class OllamaClient {
   }
 
   /**
-   * Sends a single non-streaming completion request to Ollama.
+   * Sends a non-streaming chat request to Ollama, for replaying a recorded call.
    *
-   * @param prompt the full prompt text to send
+   * @param messages role/content messages, as the call recorded them
+   * @param options Ollama sampling options (temperature, top_p, num_predict); may be empty
    * @param model model tag as recorded on the observation (e.g. "ollama/llama3.2"); a leading
    *     "ollama/" prefix is stripped since Ollama itself only knows the bare tag
-   * @return the raw text response from the model
+   * @return the reply's text
    */
-  public String generate(String prompt, String model) {
+  public String chat(List<Map<String, Object>> messages, Map<String, Object> options, String model) {
     String resolvedModel = resolveModel(model);
 
     Map<String, Object> body = new LinkedHashMap<>();
     body.put("model", resolvedModel);
-    body.put("prompt", prompt);
+    body.put("messages", messages);
     body.put("stream", false);
+    if (options != null && !options.isEmpty()) {
+      body.put("options", options);
+    }
 
     @SuppressWarnings("unchecked")
-    Map<String, Object> response =
-        restTemplate.postForObject(apiUrl + "/api/generate", body, Map.class);
+    Map<String, Object> response = restTemplate.postForObject(apiUrl + "/api/chat", body, Map.class);
 
-    if (response == null || !response.containsKey("response")) {
-      throw new IllegalStateException("Ollama returned no response for model " + resolvedModel);
+    if (response == null || !(response.get("message") instanceof Map<?, ?> message) || message.get("content") == null) {
+      throw new IllegalStateException("Ollama returned no chat message for model " + resolvedModel);
     }
-    return String.valueOf(response.get("response"));
+    return String.valueOf(message.get("content"));
   }
 
   /**

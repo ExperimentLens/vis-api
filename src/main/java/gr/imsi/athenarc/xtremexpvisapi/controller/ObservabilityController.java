@@ -98,9 +98,11 @@ public class ObservabilityController {
   @Operation(
       summary = "Run a counterfactual replay of one LLM observation in a trace",
       description =
-          "Re-runs a single GENERATION observation's prompt (merged with the supplied overrides) "
-              + "against the local Ollama model, so the original and counterfactual outputs can be "
-              + "compared. This replays reasoning only; it does not re-execute training/evaluation.")
+          "Re-runs a single GENERATION observation on the model and provider it recorded, with its "
+              + "messages (or prompt) and sampling settings. Overrides: 'messages' (the edited "
+              + "role/content list) or 'prompt' (one user message). The result lists anything that "
+              + "couldn't be resent, such as tool definitions. This replays reasoning only; it does "
+              + "not re-execute training/evaluation.")
   @ApiResponses(
       value = {
         @ApiResponse(

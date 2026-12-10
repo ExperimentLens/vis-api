@@ -5,6 +5,7 @@ import gr.imsi.athenarc.xtremexpvisapi.domain.observability.ReplayRequest;
 import gr.imsi.athenarc.xtremexpvisapi.domain.observability.ReplayResult;
 import gr.imsi.athenarc.xtremexpvisapi.domain.observability.TraceDetail;
 import java.util.Date;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import org.springframework.stereotype.Service;
@@ -51,20 +52,21 @@ public class CounterfactualReplayService {
               + ") has no model attached; only GENERATION observations can be replayed");
     }
 
-    Object newInput = InputMerger.merge(target.getInput(), request.getOverrides());
-    String prompt = extractPrompt(newInput);
+    ReplayCall call = ReplayCall.of(target.getInput(), target.getModelParameters(), request.getOverrides());
 
     String providerHint = providerHint(target.getMetadata());
     String replayModel = llmClient.resolveModel(target.getModel(), providerHint);
-    String newOutput = llmClient.generate(prompt, target.getModel(), providerHint);
+    String newOutput = llmClient.chat(call.messages(), call.parameters(), target.getModel(), providerHint);
 
-    double diffRatio = DiffUtils.tokenDiffRatio(String.valueOf(target.getOutput()), newOutput);
+    double diffRatio = DiffUtils.tokenDiffRatio(outputText(target.getOutput()), newOutput);
 
     ReplayResult result = new ReplayResult();
     result.setTraceId(traceId);
     result.setObservationId(target.getId());
     result.setOriginalInput(target.getInput());
-    result.setNewInput(newInput);
+    result.setNewInput(Map.of("messages", call.messages()));
+    result.setParameters(call.parameters());
+    result.setWarnings(call.warnings());
     result.setOriginalOutput(target.getOutput());
     result.setNewOutput(newOutput);
     result.setDiffRatio(diffRatio);
@@ -90,19 +92,20 @@ public class CounterfactualReplayService {
     return providerHint(map.get("attributes"));
   }
 
+  /**
+   * The text of a recorded output, to diff against the replay's: a string as is, the text of an
+   * assistant message ({@code {"role", "content"}}), or the SDK's {@code {"answer": ...}}.
+   */
   @SuppressWarnings("unchecked")
-  private String extractPrompt(Object input) {
-    if (input instanceof String) {
-      return (String) input;
-    }
-    if (input instanceof Map) {
-      Object prompt = ((Map<String, Object>) input).get("prompt");
-      if (prompt != null) {
-        return String.valueOf(prompt);
+  static String outputText(Object output) {
+    if (output instanceof Map<?, ?> m) {
+      Map<String, Object> map = (Map<String, Object>) m;
+      for (String key : new String[] {"content", "answer", "text", "completion"}) {
+        if (map.get(key) != null) {
+          return ReplayCall.text(map.get(key), new LinkedHashSet<>());
+        }
       }
     }
-    throw new IllegalArgumentException(
-        "Could not find a 'prompt' string in the (merged) observation input; "
-            + "supply an override for the 'prompt' key or '_raw' to replace the input wholesale");
+    return output instanceof String s ? s : String.valueOf(output);
   }
 }

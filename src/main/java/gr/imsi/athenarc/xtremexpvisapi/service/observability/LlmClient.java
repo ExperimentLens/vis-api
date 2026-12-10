@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.http.HttpEntity;
@@ -25,6 +26,8 @@ import org.springframework.web.client.RestTemplate;
 public class LlmClient {
 
   private static final String ANTHROPIC_VERSION = "2023-06-01";
+  // Anthropic requires max_tokens; used when the recorded call didn't set one.
+  private static final int DEFAULT_MAX_TOKENS = 1024;
   private static final Set<String> PROVIDERS = Set.of("anthropic", "openai", "ollama");
   // OpenAI's hosted families. gpt-oss is an open-weights model people run on Ollama.
   private static final Pattern OPENAI_MODEL =
@@ -106,29 +109,83 @@ public class LlmClient {
     return "ollama/" + model;
   }
 
-  /** Plain completion, used for counterfactual replay. */
-  public String generate(String prompt, String model) {
-    return generate(prompt, model, null);
-  }
-
-  /** Plain completion on {@code model}, with the provider the trace recorded as a routing hint. */
-  public String generate(String prompt, String model, String providerHint) {
+  /**
+   * A chat call as an observation recorded it, for replay: {@code messages} of role and text
+   * content, and the sampling {@code parameters} it was made with (temperature, top_p,
+   * max_tokens or max_completion_tokens), sent to each provider in its own form.
+   */
+  public String chat(
+      List<Map<String, Object>> messages, Map<String, Object> parameters, String model, String providerHint) {
     String resolved = resolveModel(model, providerHint);
     return switch (provider(resolved)) {
-      case "anthropic" -> anthropic(null, prompt, bareName(resolved));
-      case "openai" -> openai(null, prompt, bareName(resolved), false);
-      default -> ollamaClient.generate(prompt, bareName(resolved));
+      case "anthropic" -> anthropic(anthropicBody(messages, parameters, bareName(resolved)));
+      case "openai" -> openai(openaiBody(messages, parameters, bareName(resolved), false));
+      default -> ollamaClient.chat(messages, ollamaOptions(parameters), bareName(resolved));
     };
   }
 
   /** System + user call whose reply must be one JSON object (judge-style calls). */
   public String chatJson(String systemPrompt, String userPrompt, String model) {
     String resolved = resolveModel(model, null);
+    List<Map<String, Object>> messages =
+        List.of(Map.of("role", "system", "content", systemPrompt), Map.of("role", "user", "content", userPrompt));
     return switch (provider(resolved)) {
-      case "anthropic" -> extractJsonObject(anthropic(systemPrompt, userPrompt, bareName(resolved)));
-      case "openai" -> extractJsonObject(openai(systemPrompt, userPrompt, bareName(resolved), true));
+      case "anthropic" -> extractJsonObject(anthropic(anthropicBody(messages, Map.of(), bareName(resolved))));
+      case "openai" -> extractJsonObject(openai(openaiBody(messages, Map.of(), bareName(resolved), true)));
       default -> ollamaClient.chatJson(systemPrompt, userPrompt, bareName(resolved));
     };
+  }
+
+  /** Anthropic takes the system prompt apart from the messages and requires max_tokens. */
+  static Map<String, Object> anthropicBody(
+      List<Map<String, Object>> messages, Map<String, Object> parameters, String model) {
+    Map<String, Object> body = new LinkedHashMap<>();
+    body.put("model", model);
+    Object maxTokens = parameters.getOrDefault("max_tokens", parameters.get("max_completion_tokens"));
+    body.put("max_tokens", maxTokens == null ? DEFAULT_MAX_TOKENS : maxTokens);
+    String system =
+        messages.stream()
+            .filter(m -> "system".equals(m.get("role")))
+            .map(m -> String.valueOf(m.get("content")))
+            .collect(Collectors.joining("\n\n"));
+    if (!system.isEmpty()) {
+      body.put("system", system);
+    }
+    body.put("messages", messages.stream().filter(m -> !"system".equals(m.get("role"))).toList());
+    copy(parameters, body, "temperature", "top_p");
+    return body;
+  }
+
+  /** OpenAI gets the settings under the names the call recorded them with. */
+  static Map<String, Object> openaiBody(
+      List<Map<String, Object>> messages, Map<String, Object> parameters, String model, boolean json) {
+    Map<String, Object> body = new LinkedHashMap<>();
+    body.put("model", model);
+    body.put("messages", messages);
+    copy(parameters, body, "temperature", "top_p", "max_tokens", "max_completion_tokens");
+    if (json) {
+      body.put("response_format", Map.of("type", "json_object"));
+    }
+    return body;
+  }
+
+  /** Ollama's names for the same settings. */
+  static Map<String, Object> ollamaOptions(Map<String, Object> parameters) {
+    Map<String, Object> options = new LinkedHashMap<>();
+    copy(parameters, options, "temperature", "top_p");
+    Object maxTokens = parameters.getOrDefault("max_tokens", parameters.get("max_completion_tokens"));
+    if (maxTokens != null) {
+      options.put("num_predict", maxTokens);
+    }
+    return options;
+  }
+
+  private static void copy(Map<String, Object> from, Map<String, Object> to, String... keys) {
+    for (String key : keys) {
+      if (from.get(key) != null) {
+        to.put(key, from.get(key));
+      }
+    }
   }
 
   /** Lists models to prove the key/URL work; throws on failure. */
@@ -148,15 +205,9 @@ public class LlmClient {
     }
   }
 
-  private String anthropic(String system, String user, String model) {
+  private String anthropic(Map<String, Object> body) {
     requireKey(anthropicKey, "ANTHROPIC_API_KEY");
-    Map<String, Object> body = new LinkedHashMap<>();
-    body.put("model", model);
-    body.put("max_tokens", 1024);
-    if (system != null) {
-      body.put("system", system);
-    }
-    body.put("messages", List.of(Map.of("role", "user", "content", user)));
+    Object model = body.get("model");
 
     @SuppressWarnings("unchecked")
     Map<String, Object> response =
@@ -176,18 +227,9 @@ public class LlmClient {
     throw new IllegalStateException("Anthropic returned no content for model " + model);
   }
 
-  private String openai(String system, String user, String model, boolean json) {
+  private String openai(Map<String, Object> body) {
     requireKey(openaiKey, "OPENAI_API_KEY");
-    List<Map<String, String>> messages =
-        system == null
-            ? List.of(Map.of("role", "user", "content", user))
-            : List.of(Map.of("role", "system", "content", system), Map.of("role", "user", "content", user));
-    Map<String, Object> body = new LinkedHashMap<>();
-    body.put("model", model);
-    body.put("messages", messages);
-    if (json) {
-      body.put("response_format", Map.of("type", "json_object"));
-    }
+    Object model = body.get("model");
 
     @SuppressWarnings("unchecked")
     Map<String, Object> response =

@@ -1,6 +1,8 @@
 package gr.imsi.athenarc.xtremexpvisapi.domain.observability;
 
 import java.util.Date;
+import java.util.List;
+import java.util.Map;
 
 public class ReplayResult {
   private String traceId;
@@ -11,6 +13,8 @@ public class ReplayResult {
   private Object newOutput;
   private double diffRatio;
   private String replayModel;
+  private Map<String, Object> parameters;
+  private List<String> warnings;
   private Date createdAt;
 
   public String getTraceId() {
@@ -84,5 +88,23 @@ public class ReplayResult {
 
   public void setReplayModel(String replayModel) {
     this.replayModel = replayModel;
+  }
+
+  /** The sampling settings the replay was sent with, under the names the original call used. */
+  public Map<String, Object> getParameters() {
+    return parameters;
+  }
+
+  public void setParameters(Map<String, Object> parameters) {
+    this.parameters = parameters;
+  }
+
+  /** What couldn't be resent as the original call made it (tool definitions, images...). */
+  public List<String> getWarnings() {
+    return warnings;
+  }
+
+  public void setWarnings(List<String> warnings) {
+    this.warnings = warnings;
   }
 }

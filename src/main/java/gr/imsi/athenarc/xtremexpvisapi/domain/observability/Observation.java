@@ -18,6 +18,9 @@ public class Observation {
   private int version;
   // Object, not Map: Langfuse may return a string or null here for older observations.
   private Object metadata;
+  // Langfuse's record of the call's settings (temperature, max_tokens...), as the
+  // instrumentation reported them; values may be strings. Null for most spans.
+  private Object modelParameters;
 
   // Getters and Setters
   public String getId() {
@@ -130,5 +133,13 @@ public class Observation {
 
   public void setMetadata(Object metadata) {
     this.metadata = metadata;
+  }
+
+  public Object getModelParameters() {
+    return modelParameters;
+  }
+
+  public void setModelParameters(Object modelParameters) {
+    this.modelParameters = modelParameters;
   }
 }

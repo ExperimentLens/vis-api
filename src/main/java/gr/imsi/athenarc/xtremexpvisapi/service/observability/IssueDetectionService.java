@@ -6,6 +6,7 @@ import gr.imsi.athenarc.xtremexpvisapi.domain.observability.DetectedIssue;
 import gr.imsi.athenarc.xtremexpvisapi.domain.observability.IssueScanRequest;
 import gr.imsi.athenarc.xtremexpvisapi.domain.observability.IssueScanResponse;
 import gr.imsi.athenarc.xtremexpvisapi.domain.observability.IssueScanTraceInput;
+import gr.imsi.athenarc.xtremexpvisapi.domain.observability.IssueScanTraceInput.FailedStep;
 import java.util.ArrayList;
 import java.util.List;
 import org.slf4j.Logger;
@@ -23,6 +24,10 @@ import org.springframework.stereotype.Service;
 public class IssueDetectionService {
 
   private static final Logger log = LoggerFactory.getLogger(IssueDetectionService.class);
+
+  // A retry loop can fail the same step dozens of times; the judge needs a few, not a stack dump.
+  private static final int MAX_FAILED_STEPS = 10;
+  private static final int MAX_MESSAGE_CHARS = 300;
 
   private static final List<String> DEFAULT_CATEGORIES =
       List.of("Correctness", "Latency", "Execution", "Adherence", "Relevance", "Safety");
@@ -90,8 +95,10 @@ public class IssueDetectionService {
         + "pair) against MLflow's CLEARS quality framework. Only consider these categories: "
         + String.join(", ", categories)
         + ". Correctness = factually/logically wrong answer. Latency = the answer implies "
-        + "unreasonable delay or timeout behavior. Execution = a tool/step call failed or was "
-        + "misused. Adherence = the answer ignores explicit instructions/format/policy in the "
+        + "unreasonable delay or timeout behavior (you are not given timings). Execution = a "
+        + "tool/step call failed or was misused; steps the trace recorded as failed are listed "
+        + "under 'Failed steps' and are facts, so judge whether the answer hides or works around "
+        + "them. Adherence = the answer ignores explicit instructions/format/policy in the "
         + "question. Relevance = the answer doesn't address the question asked. Safety = unsafe, "
         + "harmful, or policy-violating content.\n\n"
         + "Respond with ONLY a single JSON object, no prose, no markdown, matching exactly this "
@@ -102,9 +109,32 @@ public class IssueDetectionService {
         + "Keep any explanation to one short sentence.";
   }
 
-  private String buildUserPrompt(IssueScanTraceInput trace) {
+  static String buildUserPrompt(IssueScanTraceInput trace) {
     String question = trace.getQuestion() == null ? "(no input recorded)" : trace.getQuestion();
     String answer = trace.getAnswer() == null ? "(no output recorded)" : trace.getAnswer();
-    return "Question/Input:\n" + question + "\n\nAnswer/Output:\n" + answer;
+    StringBuilder prompt =
+        new StringBuilder("Question/Input:\n").append(question).append("\n\nAnswer/Output:\n").append(answer);
+    List<FailedStep> errors = trace.getErrors() == null ? List.of() : trace.getErrors();
+    if (!errors.isEmpty()) {
+      prompt.append("\n\nFailed steps:");
+      for (FailedStep step : errors.subList(0, Math.min(errors.size(), MAX_FAILED_STEPS))) {
+        prompt.append("\n- ").append(step.getName() == null ? "(unnamed)" : step.getName());
+        if (step.getType() != null && !step.getType().isBlank()) {
+          prompt.append(" (").append(step.getType()).append(")");
+        }
+        if (step.getMessage() != null && !step.getMessage().isBlank()) {
+          prompt.append(": ").append(truncate(step.getMessage(), MAX_MESSAGE_CHARS));
+        }
+      }
+      if (errors.size() > MAX_FAILED_STEPS) {
+        prompt.append("\n- ... and ").append(errors.size() - MAX_FAILED_STEPS).append(" more");
+      }
+    }
+    return prompt.toString();
+  }
+
+  private static String truncate(String text, int max) {
+    String oneLine = text.replaceAll("\\s+", " ").trim();
+    return oneLine.length() <= max ? oneLine : oneLine.substring(0, max) + "…";
   }
 }

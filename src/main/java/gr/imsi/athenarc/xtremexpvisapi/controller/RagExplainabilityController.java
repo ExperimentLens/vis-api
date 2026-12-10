@@ -4,21 +4,20 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.protobuf.InvalidProtocolBufferException;
 import gr.imsi.athenarc.xtremexpvisapi.service.explainability.ExplainabilityService;
-import gr.imsi.athenarc.xtremexpvisapi.service.explainability.TraceAttributionService;
-import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
+import gr.imsi.athenarc.xtremexpvisapi.service.explainability.TraceAttributionJobs;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.CrossOrigin;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
@@ -36,34 +35,35 @@ public class RagExplainabilityController {
   private static final Logger LOG = LoggerFactory.getLogger(RagExplainabilityController.class);
 
   private final ExplainabilityService explainabilityService;
-  private final TraceAttributionService traceAttributionService;
+  private final TraceAttributionJobs traceAttributionJobs;
 
   public RagExplainabilityController(
-      ExplainabilityService explainabilityService, TraceAttributionService traceAttributionService) {
+      ExplainabilityService explainabilityService, TraceAttributionJobs traceAttributionJobs) {
     this.explainabilityService = explainabilityService;
-    this.traceAttributionService = traceAttributionService;
+    this.traceAttributionJobs = traceAttributionJobs;
   }
 
   /**
-   * "Why this answer?" for a traced RAG answer: attribution of each retrieved document and the
-   * answer without the top one, read from the trace (see TraceAttributionService). Takes minutes
-   * on a local model; cached per trace. Errors come back as {@code {"message": ...}}.
+   * Starts "Why this answer?" for a traced RAG answer (see TraceAttributionService) as a background
+   * run, or returns the run already going or a stored result; {@code rerun=true} ignores a stored
+   * result. Poll {@code GET} on the same path. A trace that can't be attributed gives 400 {@code
+   * {"message": ...}} right away.
    */
-  @PostMapping("/traces/{traceId}")
-  public ResponseEntity<?> explainTrace(@PathVariable String traceId)
-      throws JsonProcessingException, InvalidProtocolBufferException {
-    LOG.info("Received trace RAG attribution request for trace {}", traceId);
+  @PostMapping("/traces/{traceId}/attribution")
+  public ResponseEntity<?> startTraceAttribution(
+      @PathVariable String traceId, @RequestParam(defaultValue = "false") boolean rerun) {
+    LOG.info("Trace attribution requested for trace {} (rerun={})", traceId, rerun);
     try {
-      return ResponseEntity.ok(traceAttributionService.explain(traceId));
+      return ResponseEntity.accepted().body(traceAttributionJobs.start(traceId, rerun));
     } catch (IllegalArgumentException | NoSuchElementException e) {
       return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
-    } catch (StatusRuntimeException e) {
-      String message =
-          e.getStatus().getCode() == Status.Code.UNAVAILABLE
-              ? "The explainability service isn't running (it listens on port 50051)."
-              : "The explainability service failed: " + e.getStatus().getDescription();
-      return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("message", message));
     }
+  }
+
+  /** The trace's attribution: state none, queued (with how many runs go first), running, done (with the result) or failed. */
+  @GetMapping("/traces/{traceId}/attribution")
+  public Map<String, Object> getTraceAttribution(@PathVariable String traceId) {
+    return traceAttributionJobs.get(traceId);
   }
 
   /**

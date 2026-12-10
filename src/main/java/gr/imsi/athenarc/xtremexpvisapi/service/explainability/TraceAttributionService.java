@@ -12,12 +12,15 @@ import gr.imsi.athenarc.xtremexpvisapi.service.observability.LlmClient;
 import gr.imsi.athenarc.xtremexpvisapi.service.observability.ObservabilityServiceFactory;
 import gr.imsi.athenarc.xtremexpvisapi.service.observability.ReplayCall;
 import explainabilityService.ExplanationsRequest;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
-import org.springframework.cache.annotation.Cacheable;
 import org.springframework.stereotype.Service;
 
 /**
@@ -30,8 +33,17 @@ import org.springframework.stereotype.Service;
 @Service
 public class TraceAttributionService {
 
-  /** Exact Shapley values cost 2^n model calls: 8 documents is 256, already many minutes. */
-  public static final int MAX_DOCUMENTS = 8;
+  /** Above this, attribution is estimated within SAMPLED_CALL_BUDGET calls, so the cap is about noise, not cost. */
+  public static final int MAX_DOCUMENTS = 12;
+
+  // Mirrors rag_attribution.py (EXACT_MAX_PLAYERS, SAMPLED_CALL_BUDGET): exact Shapley values up to
+  // 5 documents, shared random orderings above.
+  static final int EXACT_MAX_DOCUMENTS = 5;
+  static final int SAMPLED_CALL_BUDGET = 48;
+  /** The counterfactual asks twice: with every document and without the top one. */
+  static final int COUNTERFACTUAL_CALLS = 2;
+  /** Bump when the request or the Python side changes meaning, so stored results are recomputed. */
+  static final String VERSION = "2";
 
   private final ObservabilityServiceFactory observabilityServiceFactory;
   private final ExplainabilityService explainabilityService;
@@ -58,9 +70,37 @@ public class TraceAttributionService {
       int maxTokens,
       List<String> notes) {}
 
-  // Results are cached: the same trace gives the same request, and a rerun costs minutes.
-  @Cacheable(value = "ragExplanations", key = "'trace:' + #traceId")
-  public JsonNode explain(String traceId) throws InvalidProtocolBufferException, JsonProcessingException {
+  /** A run ready to send: the request, plus what the result reports alongside it. */
+  public record Prepared(
+      String traceId, ExplanationsRequest request, String model, int documents, String traceAnswer, List<String> notes) {
+
+    /** Identifies the work: the same key gives the same result, so a stored one can be reused. */
+    public String key() {
+      try {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        digest.update(VERSION.getBytes(StandardCharsets.UTF_8));
+        return HexFormat.of().formatHex(digest.digest(request.toByteArray()));
+      } catch (NoSuchAlgorithmException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+
+    public int expectedCalls() {
+      return TraceAttributionService.expectedCalls(documents);
+    }
+  }
+
+  /** Model calls a run makes, as rag_attribution.py chooses its sampler. */
+  public static int expectedCalls(int documents) {
+    if (documents <= EXACT_MAX_DOCUMENTS) {
+      return (1 << documents) + COUNTERFACTUAL_CALLS;
+    }
+    int orderings = Math.max(2, (SAMPLED_CALL_BUDGET - 2) / Math.max(1, documents - 1));
+    return orderings * (documents - 1) + 2 + COUNTERFACTUAL_CALLS;
+  }
+
+  /** Reads the trace and builds the request; fast, and throws IllegalArgumentException when the trace can't be attributed. */
+  public Prepared prepare(String traceId) {
     TraceDetail trace = observabilityServiceFactory.getObservabilityService().getTrace(traceId);
     Plan plan = plan(trace);
 
@@ -86,13 +126,33 @@ public class TraceAttributionService {
             .setRunCounterfactual(true)
             .build();
 
-    ObjectNode result = new ObjectMapper().createObjectNode();
-    result.set("explanation", explainabilityService.explainRag(request));
-    result.put("model", model);
-    result.put("documents", plan.chunks().size());
-    result.put("traceAnswer", CounterfactualReplayService.outputText(trace.getOutput()));
-    result.set("notes", new ObjectMapper().valueToTree(plan.notes()));
+    return new Prepared(
+        traceId, request, model, plan.chunks().size(), CounterfactualReplayService.outputText(trace.getOutput()), plan.notes());
+  }
+
+  /** Runs the attribution: minutes on a local model. */
+  public ObjectNode run(Prepared prepared) throws InvalidProtocolBufferException, JsonProcessingException {
+    JsonNode explanation = explainabilityService.explainRag(prepared.request());
+    List<String> notes = new ArrayList<>(prepared.notes());
+    String sampling = samplingNote(explanation.path("plotDescr").asText(""));
+    if (sampling != null) {
+      notes.add(sampling);
+    }
+
+    ObjectMapper mapper = new ObjectMapper();
+    ObjectNode result = mapper.createObjectNode();
+    result.set("explanation", explanation);
+    result.put("model", prepared.model());
+    result.put("documents", prepared.documents());
+    result.put("traceAnswer", prepared.traceAnswer());
+    result.set("notes", mapper.valueToTree(notes));
     return result;
+  }
+
+  /** rag_attribution.py appends "Estimated from ..." to the description when it sampled. */
+  static String samplingNote(String description) {
+    int at = description.indexOf("Estimated from");
+    return at < 0 ? null : description.substring(at).strip();
   }
 
   /** Reads the attribution's inputs from the trace; throws IllegalArgumentException if it can't. */
@@ -114,7 +174,7 @@ public class TraceAttributionService {
     if (docs.size() > MAX_DOCUMENTS) {
       throw new IllegalArgumentException(
           "The retriever returned " + docs.size() + " documents; attribution handles up to " + MAX_DOCUMENTS
-              + " (it costs 2^n model calls).");
+              + ".");
     }
 
     Observation generation =

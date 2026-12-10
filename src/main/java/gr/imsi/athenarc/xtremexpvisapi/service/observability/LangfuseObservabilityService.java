@@ -20,6 +20,7 @@ import org.springframework.web.client.RestTemplate;
 import org.springframework.web.util.UriComponentsBuilder;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -109,13 +110,61 @@ public class LangfuseObservabilityService implements ObservabilityService {
   private static final ParameterizedTypeReference<Page<Observation>> OBSERVATION_PAGE = new ParameterizedTypeReference<>() {};
   private static final ParameterizedTypeReference<Page<Score>> SCORE_PAGE = new ParameterizedTypeReference<>() {};
 
+  /** How many items each list endpoint holds for a user; a change in any means the cached join is stale. */
+  private record Fingerprint(int traces, int observations, int scores) {}
+
+  private record CachedDetails(Fingerprint fingerprint, List<TraceDetail> details) {}
+
+  // Experiments whose joined trace details are kept, least recently read evicted first.
+  private static final int MAX_CACHED_EXPERIMENTS = 8;
+
+  private final Map<String, CachedDetails> detailsCache = Collections.synchronizedMap(
+      new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, CachedDetails> eldest) {
+          return size() > MAX_CACHED_EXPERIMENTS;
+        }
+      });
+
+  /**
+   * The user's traces with their observations and scores. Served from memory while Langfuse
+   * still reports the same number of traces, observations and scores for the user (three
+   * one-item requests), so a new trace, a late judge score or an annotation reloads it.
+   */
+  @Override
+  public List<TraceDetail> getTraceDetails(String projectId, String userId) {
+    String key = projectId + "|" + userId;
+    // Taken before the load: if data lands during it, the next read sees a newer count and reloads.
+    Fingerprint fingerprint = fingerprint(projectId, userId);
+    CachedDetails cached = detailsCache.get(key);
+    if (fingerprint != null && cached != null && cached.fingerprint().equals(fingerprint)) {
+      return cached.details();
+    }
+
+    List<TraceDetail> details = loadTraceDetails(projectId, userId);
+    if (fingerprint != null) {
+      detailsCache.put(key, new CachedDetails(fingerprint, details));
+    }
+    return details;
+  }
+
+  /** Null when a list endpoint gives no totals, which leaves the response uncached. */
+  private Fingerprint fingerprint(String projectId, String userId) {
+    CompletableFuture<Page<TraceRow>> traces = fetchPageAsync("traces", TRACE_PAGE, projectId, userId, 1, 1);
+    CompletableFuture<Page<Observation>> observations = fetchPageAsync("observations", OBSERVATION_PAGE, projectId, userId, 1, 1);
+    CompletableFuture<Page<Score>> scores = fetchPageAsync("scores", SCORE_PAGE, projectId, userId, 1, 1);
+
+    Meta t = traces.join().meta, o = observations.join().meta, s = scores.join().meta;
+    if (t == null || o == null || s == null) return null;
+    return new Fingerprint(t.getTotalItems(), o.getTotalItems(), s.getTotalItems());
+  }
+
   /**
    * Reads the user's traces, observations and scores through the three list endpoints
    * (a few dozen pages, fetched in parallel) and joins them by trace, instead of one
    * detail request per trace.
    */
-  @Override
-  public List<TraceDetail> getTraceDetails(String projectId, String userId) {
+  private List<TraceDetail> loadTraceDetails(String projectId, String userId) {
     CompletableFuture<Page<TraceRow>> firstTraces = fetchPageAsync("traces", TRACE_PAGE, projectId, userId, 1);
     CompletableFuture<Page<Observation>> firstObservations = fetchPageAsync("observations", OBSERVATION_PAGE, projectId, userId, 1);
     CompletableFuture<Page<Score>> firstScores = fetchPageAsync("scores", SCORE_PAGE, projectId, userId, 1);
@@ -173,12 +222,17 @@ public class LangfuseObservabilityService implements ObservabilityService {
 
   private <T> CompletableFuture<Page<T>> fetchPageAsync(
       String resource, ParameterizedTypeReference<Page<T>> type, String projectId, String userId, int page) {
+    return fetchPageAsync(resource, type, projectId, userId, page, PAGE_SIZE);
+  }
+
+  private <T> CompletableFuture<Page<T>> fetchPageAsync(
+      String resource, ParameterizedTypeReference<Page<T>> type, String projectId, String userId, int page, int limit) {
     UriComponentsBuilder uriBuilder =
         UriComponentsBuilder.fromHttpUrl(apiUrl)
             .path("/api/public/" + resource)
             .queryParam("userId", userId)
             .queryParam("page", page)
-            .queryParam("limit", PAGE_SIZE);
+            .queryParam("limit", limit);
 
     if (projectId != null && !projectId.isEmpty()) {
       uriBuilder.queryParam("projectId", projectId);

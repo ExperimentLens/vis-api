@@ -91,15 +91,15 @@ class TraceAttributionServiceTest {
   void refusesWhatItCantDo() {
     assertThrows(IllegalArgumentException.class, () -> TraceAttributionService.plan(trace(generation("llm_call", 1))));
 
-    List<String> nine = new ArrayList<>();
-    for (int i = 0; i < 9; i++) {
-      nine.add("doc " + i);
+    List<String> thirteen = new ArrayList<>();
+    for (int i = 0; i < 13; i++) {
+      thirteen.add("doc " + i);
     }
     IllegalArgumentException tooMany =
         assertThrows(
             IllegalArgumentException.class,
-            () -> TraceAttributionService.plan(trace(step("RETRIEVER", "r", 1, null, nine), generation("llm_call", 2))));
-    assertTrue(tooMany.getMessage().contains("up to 8"));
+            () -> TraceAttributionService.plan(trace(step("RETRIEVER", "r", 1, null, thirteen), generation("llm_call", 2))));
+    assertTrue(tooMany.getMessage().contains("up to 12"));
   }
 
   @Test
@@ -107,5 +107,22 @@ class TraceAttributionServiceTest {
     assertEquals("a.pdf", TraceAttributionService.documents(Map.of("documents", List.of(Map.of("page_content", "A", "metadata", Map.of("source", "a.pdf"))))).get(0)[1]);
     assertEquals("document 1", TraceAttributionService.documents(List.of("plain text")).get(0)[1]);
     assertTrue(TraceAttributionService.documents(List.of("A", Map.of("score", 0.3))).isEmpty());
+  }
+
+  @Test
+  void expectedCallsMatchTheSamplerInRagAttribution() {
+    // Exact up to 5 documents (2^n), then orderings within the budget; +2 for the counterfactual.
+    assertEquals(18, TraceAttributionService.expectedCalls(4));
+    assertEquals(34, TraceAttributionService.expectedCalls(5));
+    assertEquals(9 * 5 + 2 + 2, TraceAttributionService.expectedCalls(6));
+    assertEquals(4 * 11 + 2 + 2, TraceAttributionService.expectedCalls(12));
+  }
+
+  @Test
+  void samplingNoteIsReadFromTheDescription() {
+    assertEquals(
+        "Estimated from 6 random orderings of the 8 documents.",
+        TraceAttributionService.samplingNote("Shapley-value attribution of each chunk. Estimated from 6 random orderings of the 8 documents."));
+    assertEquals(null, TraceAttributionService.samplingNote("Shapley-value attribution of each chunk."));
   }
 }

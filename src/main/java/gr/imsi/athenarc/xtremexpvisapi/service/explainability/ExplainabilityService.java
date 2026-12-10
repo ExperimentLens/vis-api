@@ -139,6 +139,22 @@ public class ExplainabilityService {
     return objectMapper.readTree(jsonString);
   }
 
+  /** Sends a ready-built RAG attribution request (see TraceAttributionService). Not cached here. */
+  public JsonNode explainRag(ExplanationsRequest request)
+      throws InvalidProtocolBufferException, JsonProcessingException {
+    ExplanationsResponse response;
+    try {
+      response = stub.getExplanation(request);
+    } catch (StatusRuntimeException e) {
+      // Same flaky first-call INTERNAL error as GetLLMHyperparameterExplains; a second try works.
+      if (e.getStatus().getCode() != Status.Code.INTERNAL) {
+        throw e;
+      }
+      response = stub.getExplanation(request);
+    }
+    return new ObjectMapper().readTree(JsonFormat.printer().print(response));
+  }
+
   // Helper used by SpEL in @Cacheable key expression
   public static String ragExplainKey(
       String explainabilityRequest,

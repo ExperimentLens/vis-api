@@ -80,7 +80,7 @@ public class CounterfactualReplayService {
    * ({@code gen_ai.system}, newer {@code gen_ai.provider.name}); Langfuse keeps span attributes in
    * the observation's metadata, either flat or under {@code attributes}. Null when absent.
    */
-  static String providerHint(Object metadata) {
+  public static String providerHint(Object metadata) {
     if (!(metadata instanceof Map<?, ?> map)) {
       return null;
     }
@@ -97,7 +97,7 @@ public class CounterfactualReplayService {
    * assistant message ({@code {"role", "content"}}), or the SDK's {@code {"answer": ...}}.
    */
   @SuppressWarnings("unchecked")
-  static String outputText(Object output) {
+  public static String outputText(Object output) {
     if (output instanceof Map<?, ?> m) {
       Map<String, Object> map = (Map<String, Object>) m;
       for (String key : new String[] {"content", "answer", "text", "completion"}) {

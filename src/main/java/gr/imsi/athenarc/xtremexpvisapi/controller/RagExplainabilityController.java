@@ -4,8 +4,15 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.protobuf.InvalidProtocolBufferException;
 import gr.imsi.athenarc.xtremexpvisapi.service.explainability.ExplainabilityService;
+import gr.imsi.athenarc.xtremexpvisapi.service.explainability.TraceAttributionService;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import java.util.Map;
+import java.util.NoSuchElementException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -29,9 +36,34 @@ public class RagExplainabilityController {
   private static final Logger LOG = LoggerFactory.getLogger(RagExplainabilityController.class);
 
   private final ExplainabilityService explainabilityService;
+  private final TraceAttributionService traceAttributionService;
 
-  public RagExplainabilityController(ExplainabilityService explainabilityService) {
+  public RagExplainabilityController(
+      ExplainabilityService explainabilityService, TraceAttributionService traceAttributionService) {
     this.explainabilityService = explainabilityService;
+    this.traceAttributionService = traceAttributionService;
+  }
+
+  /**
+   * "Why this answer?" for a traced RAG answer: attribution of each retrieved document and the
+   * answer without the top one, read from the trace (see TraceAttributionService). Takes minutes
+   * on a local model; cached per trace. Errors come back as {@code {"message": ...}}.
+   */
+  @PostMapping("/traces/{traceId}")
+  public ResponseEntity<?> explainTrace(@PathVariable String traceId)
+      throws JsonProcessingException, InvalidProtocolBufferException {
+    LOG.info("Received trace RAG attribution request for trace {}", traceId);
+    try {
+      return ResponseEntity.ok(traceAttributionService.explain(traceId));
+    } catch (IllegalArgumentException | NoSuchElementException e) {
+      return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
+    } catch (StatusRuntimeException e) {
+      String message =
+          e.getStatus().getCode() == Status.Code.UNAVAILABLE
+              ? "The explainability service isn't running (it listens on port 50051)."
+              : "The explainability service failed: " + e.getStatus().getDescription();
+      return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("message", message));
+    }
   }
 
   /**

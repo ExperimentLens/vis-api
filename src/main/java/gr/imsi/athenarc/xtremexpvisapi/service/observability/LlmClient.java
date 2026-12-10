@@ -4,6 +4,8 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.http.HttpEntity;
@@ -15,13 +17,18 @@ import org.springframework.web.client.RestTemplate;
 /**
  * Routes LLM calls (judge, replay) to a provider by the model's prefix, using the same
  * {@code <provider>/<model>} naming as the SDK (litellm): {@code anthropic/claude-sonnet-5-5},
- * {@code openai/gpt-4o-mini}, {@code ollama/llama3.2}. A bare name is treated as an Ollama tag.
+ * {@code openai/gpt-4o-mini}, {@code ollama/llama3.2}. A bare name, as OpenAI/Anthropic wrappers
+ * and OpenTelemetry instrumentation record it, is routed by {@link #resolveModel}.
  * {@code openai/} works with any OpenAI-compatible server via {@code openai.api.url}.
  */
 @Component
 public class LlmClient {
 
   private static final String ANTHROPIC_VERSION = "2023-06-01";
+  private static final Set<String> PROVIDERS = Set.of("anthropic", "openai", "ollama");
+  // OpenAI's hosted families. gpt-oss is an open-weights model people run on Ollama.
+  private static final Pattern OPENAI_MODEL =
+      Pattern.compile("^(gpt-(?!oss)|chatgpt-|o\\d|text-|davinci|babbage)", Pattern.CASE_INSENSITIVE);
 
   private final OllamaClient ollamaClient;
   private final RestTemplate restTemplate;
@@ -69,23 +76,58 @@ public class LlmClient {
     return openaiUrl;
   }
 
+  /**
+   * The {@code <provider>/<model>} a call will run on. An explicit, known prefix wins; then the
+   * provider the trace recorded (OpenTelemetry's {@code gen_ai.system}); then the model family
+   * ({@code claude-*} is Anthropic, {@code gpt-4o} is OpenAI); anything else is an Ollama tag.
+   */
+  public String resolveModel(String model, String providerHint) {
+    return resolve(model == null || model.isBlank() ? defaultJudgeModel : model.trim(), providerHint);
+  }
+
+  static String resolve(String model, String providerHint) {
+    int slash = model.indexOf('/');
+    if (slash > 0 && PROVIDERS.contains(model.substring(0, slash).toLowerCase())) {
+      return model.substring(0, slash).toLowerCase() + model.substring(slash);
+    }
+    String hint = providerHint == null ? "" : providerHint.trim().toLowerCase();
+    if (PROVIDERS.contains(hint)) {
+      return hint + "/" + model;
+    }
+    // A ":tag" (llama3.2:latest, gpt-oss:20b) is Ollama's naming, whatever the family.
+    if (!model.contains(":")) {
+      if (model.toLowerCase().startsWith("claude")) {
+        return "anthropic/" + model;
+      }
+      if (OPENAI_MODEL.matcher(model).find()) {
+        return "openai/" + model;
+      }
+    }
+    return "ollama/" + model;
+  }
+
   /** Plain completion, used for counterfactual replay. */
   public String generate(String prompt, String model) {
-    String resolved = model == null || model.isBlank() ? defaultJudgeModel : model;
+    return generate(prompt, model, null);
+  }
+
+  /** Plain completion on {@code model}, with the provider the trace recorded as a routing hint. */
+  public String generate(String prompt, String model, String providerHint) {
+    String resolved = resolveModel(model, providerHint);
     return switch (provider(resolved)) {
       case "anthropic" -> anthropic(null, prompt, bareName(resolved));
       case "openai" -> openai(null, prompt, bareName(resolved), false);
-      default -> ollamaClient.generate(prompt, resolved);
+      default -> ollamaClient.generate(prompt, bareName(resolved));
     };
   }
 
   /** System + user call whose reply must be one JSON object (judge-style calls). */
   public String chatJson(String systemPrompt, String userPrompt, String model) {
-    String resolved = model == null || model.isBlank() ? defaultJudgeModel : model;
+    String resolved = resolveModel(model, null);
     return switch (provider(resolved)) {
       case "anthropic" -> extractJsonObject(anthropic(systemPrompt, userPrompt, bareName(resolved)));
       case "openai" -> extractJsonObject(openai(systemPrompt, userPrompt, bareName(resolved), true));
-      default -> ollamaClient.chatJson(systemPrompt, userPrompt, resolved);
+      default -> ollamaClient.chatJson(systemPrompt, userPrompt, bareName(resolved));
     };
   }
 

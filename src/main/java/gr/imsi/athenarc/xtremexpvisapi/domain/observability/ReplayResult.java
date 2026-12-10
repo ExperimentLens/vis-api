@@ -10,6 +10,7 @@ public class ReplayResult {
   private Object originalOutput;
   private Object newOutput;
   private double diffRatio;
+  private String replayModel;
   private Date createdAt;
 
   public String getTraceId() {
@@ -74,5 +75,14 @@ public class ReplayResult {
 
   public void setCreatedAt(Date createdAt) {
     this.createdAt = createdAt;
+  }
+
+  /** The {@code <provider>/<model>} the replay ran on, which can differ from what the trace recorded. */
+  public String getReplayModel() {
+    return replayModel;
+  }
+
+  public void setReplayModel(String replayModel) {
+    this.replayModel = replayModel;
   }
 }

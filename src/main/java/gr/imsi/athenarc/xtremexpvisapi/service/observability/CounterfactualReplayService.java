@@ -54,7 +54,9 @@ public class CounterfactualReplayService {
     Object newInput = InputMerger.merge(target.getInput(), request.getOverrides());
     String prompt = extractPrompt(newInput);
 
-    String newOutput = llmClient.generate(prompt, target.getModel());
+    String providerHint = providerHint(target.getMetadata());
+    String replayModel = llmClient.resolveModel(target.getModel(), providerHint);
+    String newOutput = llmClient.generate(prompt, target.getModel(), providerHint);
 
     double diffRatio = DiffUtils.tokenDiffRatio(String.valueOf(target.getOutput()), newOutput);
 
@@ -66,8 +68,26 @@ public class CounterfactualReplayService {
     result.setOriginalOutput(target.getOutput());
     result.setNewOutput(newOutput);
     result.setDiffRatio(diffRatio);
+    result.setReplayModel(replayModel);
     result.setCreatedAt(new Date());
     return result;
+  }
+
+  /**
+   * The provider the instrumentation recorded, per OpenTelemetry's GenAI conventions
+   * ({@code gen_ai.system}, newer {@code gen_ai.provider.name}); Langfuse keeps span attributes in
+   * the observation's metadata, either flat or under {@code attributes}. Null when absent.
+   */
+  static String providerHint(Object metadata) {
+    if (!(metadata instanceof Map<?, ?> map)) {
+      return null;
+    }
+    for (String key : new String[] {"gen_ai.provider.name", "gen_ai.system"}) {
+      if (map.get(key) instanceof String value && !value.isBlank()) {
+        return value;
+      }
+    }
+    return providerHint(map.get("attributes"));
   }
 
   @SuppressWarnings("unchecked")

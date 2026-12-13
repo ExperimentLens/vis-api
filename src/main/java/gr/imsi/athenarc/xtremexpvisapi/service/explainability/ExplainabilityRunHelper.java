@@ -32,7 +32,8 @@ import org.springframework.stereotype.Component;
  * considered "similar" to a reference run.
  *
  * <p><strong>Current heuristic:</strong> runs are considered similar if they define the exact same
- * set of parameter keys, regardless of the values used.
+ * set of parameter keys, regardless of the values used. LLM hyperparameter explanations are looser:
+ * they fit on every completed run that shares a key (see {@link LlmSurrogateTable}).
  */
 @Component
 @Log
@@ -404,59 +405,81 @@ public class ExplainabilityRunHelper {
           "Run not found for experimentId: " + experimentId + ", runId: " + runId);
     }
 
-    List<Run> similarRuns = findSimilarRuns(run);
-    similarRuns.add(run);
-    if (similarRuns.size() < 2) {
+    List<Run> runs = findComparableRuns(run);
+    Set<String> identifierParams = identifierParams(experimentId, runs);
+    LlmSurrogateTable table =
+        LlmSurrogateTable.build(
+            runs, targetMetricName, identifierParams, requestBuilder.getFeature1());
+    if (table.rows().size() < 2) {
       throw new IllegalArgumentException(
-          "Not enough runs with matching hyperparameter keys to train a surrogate model for run: "
+          "Not enough runs with metric '"
+              + targetMetricName
+              + "' to train a surrogate model for run: "
               + runId);
     }
 
     if (requestBuilder.getExplanationMethod().equals("ale")
         && requestBuilder.getFeature1().isEmpty()) {
       requestBuilder.setFeature1(
-          findFirstDifferingParameter(similarRuns)
+          table
+              .firstVaryingParam()
               .orElseThrow(() -> new IllegalArgumentException("No differing parameters found")));
     }
 
-    Set<String> identifierParams = identifierParams(experimentId, similarRuns);
-    identifierParams.remove(requestBuilder.getFeature1());
-    if (!identifierParams.isEmpty()) {
-      LOG.info("LLM hyperparameter explanation - ignoring identifier params: " + identifierParams);
-    }
-
-    for (Run similarRun : similarRuns) {
-      List<Param> params = similarRun.getParams();
-      if (params == null || params.isEmpty()) {
-        LOG.warn("No hyperparameters found for run: " + similarRun.getId() + ", skipping.");
-        continue;
-      }
-
+    for (LlmSurrogateTable.Row row : table.rows()) {
       Hyperparameters.Builder hyperparametersBuilder = Hyperparameters.newBuilder();
-      double metricValue = getMetricValue(similarRun, targetMetricName);
-      hyperparametersBuilder.setMetricValue((float) metricValue);
-
-      for (Param param : params) {
-        if (identifierParams.contains(param.getName())) {
-          continue;
-        }
-        HyperparameterList.Builder hyperparameterListBuilder = HyperparameterList.newBuilder();
-        hyperparameterListBuilder.setValues(param.getValue());
-        try {
-          Double.parseDouble(param.getValue());
-          hyperparameterListBuilder.setType("numeric");
-        } catch (NumberFormatException e) {
-          hyperparameterListBuilder.setType("categorical");
-        }
-        hyperparametersBuilder.putHyperparameter(
-            param.getName(), hyperparameterListBuilder.build());
-      }
-
-      requestBuilder.putHyperConfigs(similarRun.getId(), hyperparametersBuilder.build());
+      hyperparametersBuilder.setMetricValue((float) row.metric());
+      row.values()
+          .forEach(
+              (name, value) ->
+                  hyperparametersBuilder.putHyperparameter(
+                      name,
+                      HyperparameterList.newBuilder()
+                          .setValues(value)
+                          .setType(table.types().get(name))
+                          .build()));
+      requestBuilder.putHyperConfigs(row.runId(), hyperparametersBuilder.build());
     }
 
-    LOG.info("LLM hyperparameter explanation - similar runs used: " + similarRuns.size());
+    LOG.info(
+        "LLM hyperparameter explanation - runs used: {}, without the metric: {}, params: {},"
+            + " ignored as identifiers: {}, dropped as aliases: {}",
+        table.rows().size(),
+        table.runsWithoutMetric(),
+        table.types(),
+        identifierParams,
+        table.droppedAliases());
     return requestBuilder.build();
+  }
+
+  /**
+   * The runs an LLM surrogate model is fitted on: the reference run and every other completed run
+   * of the experiment that shares a param name with it. Unlike {@link #findSimilarRuns}, the param
+   * names need not match: in a sweep where only retrieval runs set {@code top_k}, requiring the
+   * same names would split the runs in two and hide the effect of retrieval.
+   */
+  private List<Run> findComparableRuns(Run referenceRun) {
+    Set<String> referenceKeys = getParamNames(referenceRun);
+    List<Run> runs = new ArrayList<>();
+    runs.add(referenceRun);
+    if (referenceKeys.isEmpty()) {
+      return runs;
+    }
+
+    ResponseEntity<List<Run>> response =
+        experimentServiceFactory
+            .getActiveService()
+            .getRunsForExperiment(referenceRun.getExperimentId());
+    if (!response.getStatusCode().is2xxSuccessful() || response.getBody() == null) {
+      return runs;
+    }
+
+    response.getBody().stream()
+        .filter(other -> !other.getId().equals(referenceRun.getId()))
+        .filter(other -> other.getStatus() == Run.Status.COMPLETED)
+        .filter(other -> getParamNames(other).stream().anyMatch(referenceKeys::contains))
+        .forEach(runs::add);
+    return runs;
   }
 
   /**
@@ -503,15 +526,7 @@ public class ExplainabilityRunHelper {
   }
 
   private static boolean isNumeric(String value) {
-    if (value == null) {
-      return false;
-    }
-    try {
-      Double.parseDouble(value);
-      return true;
-    } catch (NumberFormatException e) {
-      return false;
-    }
+    return LlmSurrogateTable.isNumeric(value);
   }
 
   private static final java.util.regex.Pattern RAG_CHUNK_MARKER =

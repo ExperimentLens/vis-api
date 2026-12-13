@@ -127,8 +127,8 @@ public class ExplainabilityService {
     try {
       response = stub.getExplanation(request);
     } catch (StatusRuntimeException e) {
-      // About 1 in 15 first calls fail with INTERNAL "end-of-stream mid-frame"; a second try works.
-      if (e.getStatus().getCode() != Status.Code.INTERNAL) {
+      // About 1 in 15 first calls fail in transport (see isTransportFlake); a second try works.
+      if (!isTransportFlake(e)) {
         throw e;
       }
       response = stub.getExplanation(request);
@@ -146,13 +146,25 @@ public class ExplainabilityService {
     try {
       response = stub.getExplanation(request);
     } catch (StatusRuntimeException e) {
-      // Same flaky first-call INTERNAL error as GetLLMHyperparameterExplains; a second try works.
-      if (e.getStatus().getCode() != Status.Code.INTERNAL) {
+      // Same flaky first call as GetLLMHyperparameterExplains; a second try works.
+      if (!isTransportFlake(e)) {
         throw e;
       }
       response = stub.getExplanation(request);
     }
     return new ObjectMapper().readTree(JsonFormat.printer().print(response));
+  }
+
+  /**
+   * The explainability service's call sometimes breaks in transport rather than in the
+   * computation: INTERNAL "end-of-stream mid-frame", or UNKNOWN "missing GRPC status in response".
+   * Both succeed when sent again; any other error is real and is passed on.
+   */
+  static boolean isTransportFlake(StatusRuntimeException e) {
+    Status.Code code = e.getStatus().getCode();
+    String description = String.valueOf(e.getStatus().getDescription());
+    return code == Status.Code.INTERNAL
+        || (code == Status.Code.UNKNOWN && description.contains("missing GRPC status"));
   }
 
   // Helper used by SpEL in @Cacheable key expression
